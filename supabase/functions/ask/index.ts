@@ -1,12 +1,12 @@
-// Ask CRM: passes the Admin's question to Claude. The answer's numbers are worked out by the CRM page itself;
-// this function only holds the key, the instructions and the list of tables. It cannot read or change any record.
-// Secret needed: ANTHROPIC_API_KEY
+// Ask CRM: passes the Admin's question to OpenAI with the Admin's own key, and saves, tests or deletes that key.
+// The answer's numbers are worked out by the CRM page itself; this function does not read or change any record.
+// The key is never sent back to the page and never written to the logs.
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
-const MODEL = "claude-haiku-5-5";
+const MODELS = ["gpt-6-luna", "gpt-6.1-terra"];
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, apikey, content-type",
@@ -74,9 +74,11 @@ Answering:
 
 const TOOLS = [
   {
+    type: "function",
+    strict: false,
     name: "query",
     description: "Read one table of the CRM with filters, grouping, totals and sorting. Returns up to 60 rows, the number of rows found and the totals of all of them.",
-    input_schema: {
+    parameters: {
       type: "object",
       properties: {
         table: { type: "string" },
@@ -88,7 +90,7 @@ const TOOLS = [
             properties: {
               column: { type: "string" },
               op: { type: "string", enum: ["=", "!=", ">", ">=", "<", "<=", "contains", "in"] },
-              value: { type: ["string", "number"], description: "For in: values separated by commas." },
+              value: { type: "string", description: "Numbers and dates as text too. For in: values separated by commas." },
             },
             required: ["column", "op", "value"],
           },
@@ -105,18 +107,63 @@ const TOOLS = [
       required: ["table"],
     },
   },
-  { name: "overview", description: "Present totals of the whole business: open files, designs in each department, pieces waiting, late work, unpaid wages and vendor bills, account balances.", input_schema: { type: "object", properties: {} } },
+  { type: "function", strict: false, name: "overview", description: "Present totals of the whole business: open files, designs in each department, pieces waiting, late work, unpaid wages and vendor bills, account balances.", parameters: { type: "object", properties: {} } },
 ];
 
-const BLOCKS = ["text", "tool_use", "tool_result", "thinking", "redacted_thinking"];
-function check(m: any) {
-  if (!Array.isArray(m) || !m.length || m.length > 40 || m.at(-1)?.role !== "user") throw new Bad("Invalid request");
-  for (const x of m) {
-    if (x?.role !== "user" && x?.role !== "assistant") throw new Bad("Invalid request");
-    if (typeof x.content !== "string" && !(Array.isArray(x.content) && x.content.every((b: any) => BLOCKS.includes(b?.type)))) throw new Bad("Invalid request");
-  }
-  return m.map((x: any) => ({ role: x.role, content: x.content }));
+const str = (x: unknown) => { if (typeof x !== "string") throw new Bad("Invalid request"); return x; };
+// The page sends plain turns, the results of its tables, and OpenAI's own items from the step before
+function toInput(m: any) {
+  if (!Array.isArray(m) || !m.length || m.length > 40) throw new Bad("Invalid request");
+  return m.flatMap((x: any): any[] => {
+    if (Array.isArray(x?.items)) return x.items.map(item);
+    if (Array.isArray(x?.results)) return x.results.map((o: any) => ({ type: "function_call_output", call_id: str(o?.id), output: str(o?.output) }));
+    if (x?.role === "user" || x?.role === "assistant") return [{ role: x.role, content: str(x.text) }];
+    throw new Bad("Invalid request");
+  });
 }
+function item(o: any) {
+  if (o?.type === "reasoning") return { type: o.type, id: str(o.id), summary: Array.isArray(o.summary) ? o.summary : [], encrypted_content: str(o.encrypted_content) };
+  if (o?.type === "function_call") return { type: o.type, call_id: str(o.call_id), name: str(o.name), arguments: str(o.arguments) };
+  if (o?.type === "message") return { type: o.type, role: "assistant", ...(o.phase ? { phase: str(o.phase) } : {}), content: [{ type: "output_text", text: textOf(o) }] };
+  throw new Bad("Invalid request");
+}
+const textOf = (o: any) => (o.content ?? []).map((c: any) => c.type === "output_text" ? c.text : c.type === "refusal" ? c.refusal : "").join("");
+
+const openai = (key: string, body: unknown) => fetch("https://api.openai.com/v1/responses", {
+  method: "POST",
+  headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+  signal: AbortSignal.timeout(100_000),
+});
+// Only the code is logged: OpenAI's message can contain a part of the key
+async function problem(r: Response) {
+  const e = (await r.json().catch(() => null))?.error, code = String(e?.code ?? ""), type = String(e?.type ?? "");
+  console.error("openai", r.status, code, type);
+  if (r.status === 401 || r.status === 403) return "bad_key";
+  if (r.status === 429 && /quota|credit|spend_limit|usage_limit|billing/.test(code + type)) return "no_balance";
+  if (code === "model_not_found" || r.status === 404) return "no_model";
+  return r.status === 429 || r.status >= 500 ? "busy" : "other";
+}
+const SAY: Record<string, string> = {
+  bad_key: "OpenAI એ આ key સ્વીકારી નહીં. key ખોટી છે, બંધ થઈ ગઈ છે, કે એને પૂરી પરવાનગી નથી. Integration પેજમાં નવી key નાખો.",
+  no_balance: "OpenAI ના ખાતામાં બેલેન્સ નથી કે ખર્ચની લિમિટ પૂરી થઈ ગઈ છે. OpenAI ના Billing માં જોઈ લો.",
+  no_model: "તમારા OpenAI ખાતામાં આ AI મોડલ ચાલુ નથી. Integration પેજમાં બીજું મોડલ પસંદ કરો.",
+  busy: "OpenAI અત્યારે વ્યસ્ત છે. એક મિનિટ પછી ફરી પ્રયત્ન કરો.",
+  other: "OpenAI તરફથી જવાબ ન મળ્યો. ફરી પ્રયત્ન કરો.",
+};
+// A very small question, to see that the key, the balance and the model work
+async function tryKey(key: string, model: string) {
+  const r = await openai(key, { model, store: false, max_output_tokens: 16, input: "Say ok" });
+  if (!r.ok) return await problem(r);
+  await r.body?.cancel();
+  return "";
+}
+async function rpc(name: string, args?: Record<string, unknown>) {
+  const { data, error } = await db.rpc(name, args);
+  if (error) { console.error(name, error.code); throw new Bad("સેવ ન થયું. ફરી પ્રયત્ન કરો.", 500); }
+  return data;
+}
+const pick = (m: unknown) => { if (!MODELS.includes(m as string)) throw new Bad("AI મોડલ પસંદ કરો."); return m as string; };
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -132,42 +179,54 @@ Deno.serve(async (req) => {
     if (text.length > 400_000) throw new Bad("આ સવાલ બહુ મોટો છે.", 413);
     let body: any;
     try { body = JSON.parse(text); } catch { throw new Bad("Invalid request"); }
-    const messages = check(body?.messages);
-    const key = (Deno.env.get("ANTHROPIC_API_KEY") ?? "").trim();
-    if (!key) throw new Bad("NO_KEY", 503);
 
-    const call = () => fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: { "x-api-key": key, "anthropic-version": "2026-10-21", "content-type": "application/json" },
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 6000,
-        output_config: { effort: "medium" },
-        system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
-        tools: TOOLS,
-        messages,
-      }),
-      signal: AbortSignal.timeout(90_000),
+    if (body?.action === "status") return reply({ key: await rpc("integration_status") });
+    if (body?.action === "delete") { await rpc("integration_delete"); return reply({ key: null }); }
+    if (body?.action === "model") { await rpc("integration_model", { new_model: pick(body.model) }); return reply({ key: await rpc("integration_status") }); }
+    if (body?.action === "save") {
+      const key = String(body.key ?? "").trim(), model = pick(body.model);
+      if (/^sk-ant-/.test(key)) throw new Bad("આ Claude ની key છે. અહીં OpenAI ની key નાખો.");
+      if (!/^sk-[A-Za-z0-9_-]{20,400}$/.test(key)) throw new Bad("આ key બરાબર નથી લાગતી. OpenAI ની key sk- થી શરૂ થાય છે. આખી કોપી કરીને નાખો.");
+      const p = await tryKey(key, model);
+      // A right key without balance is still saved. A wrong one, or one that could not be tested, is not.
+      if (p && p !== "no_balance" && p !== "no_model") throw new Bad(p === "bad_key" ? "OpenAI એ આ key સ્વીકારી નહીં, એટલે સેવ નથી કરી. key ફરી કોપી કરો, કે OpenAI માં નવી બનાવો." : SAY[p]);
+      await rpc("integration_save", { new_key: key, new_model: model, by_user: who.user.id });
+      return reply({ key: await rpc("integration_status"), warn: p ? "key સેવ થઈ ગઈ, પણ: " + SAY[p] : "" });
+    }
+    const saved: any = await rpc("integration_key");
+    if (!saved?.key) throw new Bad("NO_KEY", 503);
+    if (body?.action === "test") { const p = await tryKey(saved.key, saved.model); return reply({ ok: !p, warn: p ? SAY[p] : "" }); }
+
+    const input = toInput(body?.messages);
+    const ask = () => openai(saved.key, {
+      model: saved.model,
+      store: false,
+      instructions: SYSTEM,
+      tools: TOOLS,
+      input,
+      reasoning: { effort: "medium" },
+      include: ["reasoning.encrypted_content"],
+      max_output_tokens: 16000,
     });
-    let r = await call();
-    if (r.status === 429 || r.status >= 500) {
-      await r.body?.cancel();
+    let r = await ask(), p = r.ok ? "" : await problem(r);
+    if (p === "busy") {
       await new Promise((z) => setTimeout(z, 2500));
-      r = await call();
+      r = await ask();
+      p = r.ok ? "" : await problem(r);
     }
-    const j: any = await r.json().catch(() => null);
-    if (!r.ok) {
-      const m = String(j?.error?.message ?? "");
-      console.error("claude", r.status, j?.error?.type, m);
-      if (r.status === 401 || r.status === 403) throw new Bad("AI ની key ખોટી છે કે બંધ થઈ ગઈ છે. નવી key નાખો.", 502);
-      if (r.status === 402 || /credit|billing/i.test(m)) throw new Bad("AI ના ખાતામાં બેલેન્સ પૂરું થઈ ગયું છે. platform.claude.com પર ક્રેડિટ ઉમેરો.", 502);
-      if (r.status === 429 || r.status >= 500) throw new Bad("AI અત્યારે વ્યસ્ત છે. એક મિનિટ પછી ફરી પૂછો.", 502);
-      throw new Bad("AI તરફથી જવાબ ન મળ્યો. નવેસરથી પૂછી જુઓ.", 502);
-    }
-    return reply({ content: j.content, stop_reason: j.stop_reason });
+    if (p) throw new Bad(SAY[p], 502);
+    const j: any = await r.json(), out: any[] = j.output ?? [];
+    if (j.status === "failed") throw new Bad(SAY.other, 502);
+    const cut = j.status === "incomplete";
+    return reply({
+      text: out.filter((o) => o.type === "message").map(textOf).join("\n").trim(),
+      calls: cut ? [] : out.filter((o) => o.type === "function_call").map((o) => ({ id: o.call_id, name: o.name, args: o.arguments })),
+      items: out.filter((o) => ["reasoning", "function_call", "message"].includes(o.type) && (o.type !== "reasoning" || o.encrypted_content)),
+      cut,
+    });
   } catch (e) {
     if (e instanceof Bad) return reply({ error: e.message }, e.status);
-    console.error("ask", (e as Error)?.name, (e as Error)?.message);
-    return reply({ error: "AI સાથે જોડાણ ન થયું. ફરી પૂછી જુઓ." }, 502);
+    console.error("ask", (e as Error)?.name);
+    return reply({ error: "AI સાથે જોડાણ ન થયું. ફરી પ્રયત્ન કરો." }, 502);
   }
 });
